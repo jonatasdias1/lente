@@ -132,6 +132,11 @@ td.r,th.r{text-align:right;white-space:nowrap}
 .opt .t{font-weight:700}
 .opt .p{font-size:20px;font-weight:800;font-variant-numeric:tabular-nums}
 .note{font-size:13px;color:var(--muted);margin-top:10px}
+.reneg{margin-top:14px;padding:14px 16px;border:1.5px solid var(--accent);border-radius:16px;background:var(--accent-soft)}
+.reneg .rprev{margin-top:12px;font-size:14px;line-height:1.5}
+.reneg .rprev b{font-weight:700}
+.reneg .ext{color:var(--part);font-weight:700}
+.reneg .btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
 /* reserva para compra */
 .buytop{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .buytop .box{background:var(--panel);border-radius:16px;padding:14px;display:grid;gap:4px;min-width:0}
@@ -684,8 +689,91 @@ a.dep:hover b{color:var(--accent)}
     state.people = state.people.filter(function(p){ return p.id !== pid; });
   }
 
+  /* ---------- renegociação: refaz as parcelas em aberto ---------- */
+  // o que está em aberto: meses com pago < previsto. Meses pagos (e o que já entrou nos parciais) ficam como estão.
+  function renegBase(it){
+    var rows = parcOf(it.id), open = rows.filter(function(r){ return r.pago < r.prev; }), keep = {};
+    rows.forEach(function(r){ if (r.pago > 0 || r.pago >= r.prev) keep[r.mes] = 1; });
+    return {rows:rows, open:open, keep:keep, saldo: sum(open, function(r){ return r.prev - r.pago; }),
+      lastOpen: open.length ? open[open.length-1].mes : null};
+  }
+  // modo "val": a pessoa diz quanto paga por mês; modo "n": em quantos meses
+  function renegPlan(b, extra, mode, val, n, mes){
+    var saldo = b.saldo + extra, vals = [];
+    if (!(saldo > 0) || !/^\d{4}-\d{2}$/.test(mes)) return null;
+    if (mode === "val") {
+      if (!(val > 0)) return null;
+      n = Math.ceil(saldo / val);
+      if (n > 240) return {saldo:saldo, err:"Com "+brl(val)+" por mês seriam mais de 240 meses. Aumente o valor."};
+      for (var i = 0; i < n; i++) vals.push(i === n-1 ? saldo - val*(n-1) : val);
+    } else {
+      if (!(n > 0)) return null;
+      if (n > 240) return {saldo:saldo, err:"Use no máximo 240 meses."};
+      var base = Math.floor(saldo / n);
+      for (var j = 0; j < n; j++) vals.push(j === n-1 ? saldo - base*(n-1) : base);
+    }
+    // meses que já têm pagamento ficam de fora; a parcela vai para o mês seguinte
+    var months = [], m = mes;
+    while (months.length < vals.length) { if (!b.keep[m]) months.push(m); m = addMonths(m, 1); }
+    return {saldo:saldo, vals:vals, months:months, n:vals.length, per:vals[0], last:vals[vals.length-1], end:months[months.length-1]};
+  }
+  function monthsBetween(a, b){ var pa = a.split("-"), pb = b.split("-"); return (+pb[0] - +pa[0])*12 + (+pb[1] - +pa[1]); }
+  function renegBox(it){
+    var b = renegBase(it), late = itemCalc(it).late;
+    return '<div class="reneg" id="renegBox"><b>Recalcular dívida</b><div class="muted">Em aberto hoje: '+brl(b.saldo)+' em '+b.open.length+(b.open.length===1?' parcela':' parcelas')+
+        (late > 0 ? ', com '+brl(late)+' em atraso' : '')+(b.lastOpen ? ', terminando em '+lab(b.lastOpen) : '')+'. Preencha quanto a pessoa vai pagar por mês ou em quantos meses.</div>'+
+      '<form class="buyform" id="renegForm" style="margin-top:10px">'+
+        '<label>Quanto vai pagar por mês<input name="val" inputmode="numeric" placeholder="R$ 0" style="width:140px"></label>'+
+        '<label>Em quantos meses<input name="n" inputmode="numeric" placeholder="meses" style="width:100px"></label>'+
+        '<label>Primeiro vencimento<input name="mes" type="month" value="'+nowKey()+'"></label>'+
+        '<label>Juros ou multa (opcional)<input name="extra" inputmode="numeric" placeholder="R$ 0" style="width:130px"></label>'+
+      '</form><div class="rprev" id="renegPrev"></div>'+
+      '<div class="btns"><button class="btn" id="renegOk" disabled>Aplicar renegociação</button><button class="btn ghost" id="renegCancel">Cancelar</button></div></div>';
+  }
+  function bindReneg(it){
+    var rb = document.getElementById("renegBtn");
+    if (rb) rb.onclick = function(){ reneg = it.id; render(); var f = document.getElementById("renegForm"); if (f) f.val.focus(); };
+    var f = document.getElementById("renegForm"); if (!f) return;
+    var b = renegBase(it), mode = "val", plan = null, out = document.getElementById("renegPrev"), ok = document.getElementById("renegOk");
+    function upd(){
+      plan = renegPlan(b, num(f.extra.value), mode, num(f.val.value), num(f.n.value), f.mes.value);
+      if (plan && plan.vals) {
+        if (mode === "val") f.n.value = plan.n; else f.val.value = plan.per;
+        var diff = b.lastOpen ? monthsBetween(b.lastOpen, plan.end) : 0;
+        var ext = !b.lastOpen ? '' : diff > 0 ? '<span class="ext">O prazo se estende '+diff+(diff===1?' mês':' meses')+'</span> (antes terminava em '+lab(b.lastOpen)+').'
+          : diff < 0 ? '<span class="ext">Termina '+(-diff)+(diff===-1?' mês':' meses')+' antes</span> (antes terminava em '+lab(b.lastOpen)+').' : 'Termina no mesmo mês de antes.';
+        out.innerHTML = 'Novo saldo <b>'+brl(plan.saldo)+'</b>'+(num(f.extra.value) ? ' (com '+brl(num(f.extra.value))+' de juros ou multa)' : '')+': <b>'+plan.n+(plan.n===1?' parcela':' parcelas')+' de '+brl(plan.per)+'</b>'+
+          (plan.n > 1 && plan.last !== plan.per ? ' e a última de '+brl(plan.last) : '')+', de '+lab(plan.months[0])+' a <b>'+lab(plan.end)+'</b>'+(plan.months[0] !== f.mes.value ? ' ('+lab(f.mes.value)+' já tem pagamento, então começa no mês seguinte)' : '')+'.<br>'+ext;
+        ok.disabled = false;
+      } else {
+        if (mode === "val") f.n.value = ""; else f.val.value = "";
+        out.innerHTML = plan && plan.err ? '<span class="err">'+plan.err+'</span>' : '<span class="muted">Preencha o valor por mês ou o número de meses.</span>';
+        ok.disabled = true;
+      }
+    }
+    f.val.addEventListener("input", function(){ mode = "val"; upd(); });
+    f.n.addEventListener("input", function(){ mode = "n"; upd(); });
+    f.extra.addEventListener("input", upd); f.mes.addEventListener("change", upd);
+    f.addEventListener("submit", function(e){ e.preventDefault(); if (!ok.disabled) ok.click(); });
+    document.getElementById("renegCancel").onclick = function(){ reneg = null; render(); };
+    ok.onclick = function(){
+      if (!plan || !plan.vals) return;
+      if (!confirm("Trocar as "+b.open.length+" parcelas em aberto por "+plan.n+" de "+brl(plan.per)+", até "+lab(plan.end)+"?")) return;
+      var ids = {}; b.open.forEach(function(r){ ids[r.id] = 1; });
+      // parcial: fica só o que já entrou; sem pagamento: sai do cronograma
+      state.parc = state.parc.filter(function(r){ return !(ids[r.id] && r.pago === 0); });
+      state.parc.forEach(function(r){ if (ids[r.id]) { r.prev = r.pago; r.rot = ((r.rot ? r.rot+" · " : "")+"parcial, resto renegociado").slice(0,80); } });
+      plan.vals.forEach(function(v, i){ state.parc.push({id:uuid(), item:it.id, mes:plan.months[i], prev:v, pago:0, rot:"Renegociação "+(i+1)+"/"+plan.n}); });
+      var nota = "Renegociado em "+fmtDate(isoToday())+": "+brl(plan.saldo)+" em "+plan.n+" × "+brl(plan.per)+" até "+lab(plan.end)+".";
+      if (HIDE) nota = "Renegociado em "+fmtDate(isoToday())+": "+plan.n+" parcelas até "+lab(plan.end)+".";
+      it.obs = ((it.obs ? it.obs+" " : "")+nota).slice(-500);
+      reneg = null; changed();
+    };
+    upd();
+  }
+
   /* ---------- painel de um item ---------- */
-  var editItem = false;
+  var editItem = false, reneg = null;
   function renderItem(it){
     var k = itemCalc(it), p = byId(state.people, it.pessoa), cur = nowKey(), aluguel = it.tipo === "aluguel";
     var endTxt = k.end ? new Date(k.end - 864e5).toLocaleDateString("pt-BR") : "-";
@@ -761,7 +849,9 @@ a.dep:hover b{color:var(--accent)}
       '</div>'+
       alert+
       '<div class="card chart"><div class="chead"><div><h2>Previsto e recebido por mês</h2><div class="muted">'+(series.length ? lab(series[0].k)+' a '+lab(series[series.length-1].k) : '')+'</div></div><div class="keys"><span><i style="background:var(--track)"></i>Previsto</span><span><i style="background:var(--accent)"></i>Recebido</span></div></div>'+bars(series, "var(--track)", "var(--accent)", "Previsto", "Recebido", false)+'</div>'+
-      '<div class="card" id="pagamentos"><div class="chead"><div><h2>Controle de pagamento</h2><div class="muted">Digite quanto recebeu em cada mês. Valor menor que o previsto conta como parcial. O previsto também pode ser ajustado.</div></div></div>'+
+      '<div class="card" id="pagamentos"><div class="chead"><div><h2>Controle de pagamento</h2><div class="muted">Digite quanto recebeu em cada mês. Valor menor que o previsto conta como parcial. O previsto também pode ser ajustado.</div></div>'+
+          (k.rest > 0 && reneg !== it.id ? '<button class="btn soft" id="renegBtn">Recalcular dívida</button>' : '')+'</div>'+
+        (reneg === it.id ? renegBox(it) : '')+
         (rows ? '<div class="sched"><table><thead><tr><th>Mês</th><th class="r">Previsto</th><th class="r">Recebido</th><th>Situação</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>' : '<div class="empty">Nenhum mês no cronograma.</div>')+
         '<form class="buyform" id="addMonth"><label>Mês<input name="mes" type="month" value="'+nextMes+'"></label><label>Previsto<input name="prev" inputmode="numeric" placeholder="'+brl(it.mensal || (k.rows.length ? k.rows[k.rows.length-1].prev : 0))+'" style="width:120px"></label>'+
           '<label>Descrição (opcional)<input name="rot" maxlength="80" style="width:170px"></label><button class="btn soft" type="submit">Adicionar mês</button></form><div class="err small" id="amErr"></div></div>'+
@@ -770,6 +860,7 @@ a.dep:hover b{color:var(--accent)}
     document.getElementById("promo").innerHTML = '<div class="small">'+esc(p ? p.nome : "")+' · falta</div><div class="val">'+brl(k.rest)+'</div>'+
       '<a class="btn" href="#pagamentos" style="text-align:center;text-decoration:none">Registrar pagamento</a>';
 
+    bindReneg(it);
     function row(id){ return byId(state.parc, id); }
     document.querySelectorAll(".ppago,.pprev").forEach(function(el){
       el.addEventListener("change", function(){
@@ -939,7 +1030,7 @@ a.dep:hover b{color:var(--accent)}
     if (!S || syncing || pending().length) return;
     var a = document.activeElement;
     if (a && (a.tagName === "INPUT" || a.tagName === "SELECT") && document.getElementById("app").contains(a)) return;
-    if (ui.newFor || ui.editPerson || editItem) return;
+    if (ui.newFor || ui.editPerson || editItem || reneg) return;
     load().then(function(){ mode = "ok"; render(); }).catch(function(){});
   }
   setInterval(function(){ if (!document.hidden) reload(); }, 60000);
@@ -1004,7 +1095,7 @@ a.dep:hover b{color:var(--accent)}
   function lock(manual){
     if (manual && S) http("/auth/v1/logout?scope=local", {method:"POST"}).catch(function(){});
     dropSession(); server = null; state = {people:[], items:[], parc:[], res:[]}; clearTimeout(retryT);
-    ui = {newFor:null, newTipo:null, editPerson:null}; editItem = false;
+    ui = {newFor:null, newTipo:null, editPerson:null}; editItem = false; reneg = null;
     closeData(); closeCalc();
     document.getElementById("app").innerHTML = "";
     document.getElementById("promo").innerHTML = "";
